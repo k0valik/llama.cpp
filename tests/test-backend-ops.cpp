@@ -35,6 +35,7 @@
 #include <fstream>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <random>
 #include <regex>
 #include <set>
@@ -3210,6 +3211,148 @@ struct test_argmax : public test_case {
 
     double max_nmse_err() override {
         return 0.0;
+    }
+};
+
+// GGML_OP_ADD_GUMBEL
+struct test_add_gumbel : public test_case {
+    const ggml_type type_ids;
+    const std::array<int64_t, 2> ne;
+    const float t;
+    const int32_t k_off;
+    const int32_t n_valid;
+    const int32_t top_k;
+    const float top_p;
+    const bool peaked; // a few large values (top-p keeps only a few) and copies of the first one
+    const bool argmax;
+
+    std::string vars() override {
+        return VARS_TO_STR9(type_ids, ne, t, k_off, n_valid, top_k, top_p, peaked, argmax);
+    }
+
+    test_add_gumbel(ggml_type type_ids = GGML_TYPE_F32, std::array<int64_t, 2> ne = {24576, 1}, float t = 1.0f, int32_t k_off = 0,
+            int32_t n_valid = 0, int32_t top_k = 0, float top_p = 1.0f, bool peaked = false, bool argmax = false)
+        : type_ids(type_ids), ne(ne), t(t), k_off(k_off), n_valid(n_valid), top_k(top_k), top_p(top_p), peaked(peaked), argmax(argmax) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne[0], ne[1]);
+        ggml_set_name(a, "a");
+
+        ggml_tensor * ids = ggml_new_tensor_1d(ctx, type_ids, ne[0]);
+        ggml_set_name(ids, "ids");
+
+        ggml_tensor * p = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 6);
+        ggml_set_name(p, "p");
+
+        ggml_tensor * out = ggml_add_gumbel(ctx, a, ids, p, k_off);
+        if (argmax) {
+            out = ggml_argmax(ctx, out);
+        }
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 rng_gen(1234);
+        for (ggml_tensor * tt = ggml_get_first_tensor(ctx); tt != NULL; tt = ggml_get_next_tensor(ctx, tt)) {
+            if (strcmp(tt->name, "ids") == 0) {
+                // distinct token ids
+                std::vector<int32_t> v(248320);
+                std::iota(v.begin(), v.end(), 0);
+                std::shuffle(v.begin(), v.end(), rng_gen);
+                v.resize(tt->ne[0]);
+                if (tt->type == GGML_TYPE_I32) {
+                    ggml_backend_tensor_set(tt, v.data(), 0, ggml_nbytes(tt));
+                } else {
+                    std::vector<float> f(v.begin(), v.end());
+                    ggml_backend_tensor_set(tt, f.data(), 0, ggml_nbytes(tt));
+                }
+            } else if (strcmp(tt->name, "p") == 0) {
+                int32_t v[6] = { (int32_t) 0x9e3779b9, 12345, 0, n_valid, top_k, 0 };
+                memcpy(&v[2], &t,     sizeof(float));
+                memcpy(&v[5], &top_p, sizeof(float));
+                ggml_backend_tensor_set(tt, v, 0, sizeof(v));
+            } else if (strcmp(tt->name, "a") == 0) {
+                std::uniform_real_distribution<float> ud(-8.0f, 8.0f);
+                std::vector<float> v(ggml_nelements(tt));
+                for (auto & x : v) {
+                    x = ud(rng_gen);
+                }
+                if (peaked) {
+                    const int64_t n = tt->ne[0];
+                    const int64_t nv = n_valid > 0 ? std::min<int64_t>(n_valid, n) : n;
+                    for (int64_t r = 0; r < tt->ne[1]; ++r) {
+                        float * row = v.data() + r*n;
+                        row[0] = 14.0f + r;
+                        row[nv/3] = 15.0f;
+                        row[nv/2] = 12.0f;
+                        // copies of the first element: invalid ones past n_valid, else many ties (> 128 candidates)
+                        for (int64_t i = n_valid > 0 ? nv : std::max<int64_t>(nv/2 + 1, n - 200); i < n; ++i) {
+                            row[i] = row[0];
+                        }
+                    }
+                }
+                ggml_backend_tensor_set(tt, v.data(), 0, ggml_nbytes(tt));
+            } else {
+                init_tensor_uniform(tt);
+            }
+        }
+    }
+
+    double max_nmse_err() override {
+        return 0.0;
+    }
+};
+
+struct test_add_gumbel_manual : public test_case {
+    const ggml_type type_ids;
+    const int64_t n;
+    const int64_t rows;
+    const float temperature;
+    const int32_t valid;
+    const int32_t top_k;
+    const float top_p;
+
+    test_add_gumbel_manual(ggml_type type_ids, int64_t n, int64_t rows, float temperature, int32_t valid, int32_t top_k, float top_p)
+        : type_ids(type_ids), n(n), rows(rows), temperature(temperature), valid(valid), top_k(top_k), top_p(top_p) {}
+
+    std::string vars() override { return VARS_TO_STR7(type_ids, n, rows, temperature, valid, top_k, top_p); }
+    double max_nmse_err() override { return 0.0; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, rows);
+        ggml_tensor * ids = ggml_new_tensor_1d(ctx, type_ids, n);
+        ggml_tensor * p = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 6);
+        ggml_set_name(a, "a");
+        ggml_set_name(ids, "ids");
+        ggml_set_name(p, "p");
+        ggml_tensor * out = ggml_add_gumbel(ctx, a, ids, p, 2);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "ids") == 0) {
+                if (type_ids == GGML_TYPE_I32) {
+                    std::vector<int32_t> ids(n);
+                    for (int64_t i = 0; i < n; ++i) ids[i] = (int32_t) i;
+                    ggml_backend_tensor_set(t, ids.data(), 0, ggml_nbytes(t));
+                } else {
+                    std::vector<float> ids(n);
+                    for (int64_t i = 0; i < n; ++i) ids[i] = (float) i;
+                    ggml_backend_tensor_set(t, ids.data(), 0, ggml_nbytes(t));
+                }
+            } else if (strcmp(t->name, "p") == 0) {
+                int32_t p[6] = { (int32_t) 0x9e3779b9, 12345, 0, valid, top_k, 0 };
+                memcpy(&p[2], &temperature, sizeof(float));
+                memcpy(&p[5], &top_p, sizeof(float));
+                ggml_backend_tensor_set(t, p, 0, sizeof(p));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
     }
 };
 
@@ -12388,6 +12531,30 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {2000, 10, 1, 1}));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {5438,  3, 1, 1}));
 
+    for (ggml_type type_ids : {GGML_TYPE_F32, GGML_TYPE_I32}) {
+        for (float t : {1.0f, 0.7f, 0.0f}) {
+            test_cases.emplace_back(new test_add_gumbel(type_ids, {24576, 1}, t, 0, 0, 0, 1.0f, false, false));
+            test_cases.emplace_back(new test_add_gumbel(type_ids, {1000, 3}, t, 2, 0, 0, 1.0f, false, false));
+            test_cases.emplace_back(new test_add_gumbel(type_ids, {24576, 1}, t, 1, 20000, 20, 0.95f, false, false));
+            test_cases.emplace_back(new test_add_gumbel(type_ids, {24576, 1}, t, 1, 20000, 20, 0.95f, true, false));
+            test_cases.emplace_back(new test_add_gumbel(type_ids, {24576, 2}, t, 0, 0, 20, 1.0f, true, false));
+            test_cases.emplace_back(new test_add_gumbel(type_ids, {1000, 3}, t, 2, 900, 64, 0.9f, true, false));
+            test_cases.emplace_back(new test_add_gumbel(type_ids, {24576, 1}, t, 0, 0, 1, 0.95f, false, false));
+            test_cases.emplace_back(new test_add_gumbel(type_ids, {24576, 1}, t, 0, 0, 128, 0.5f, false, false));
+            test_cases.emplace_back(new test_add_gumbel(type_ids, {50, 2}, t, 0, 0, 100, 0.95f, false, false));
+            test_cases.emplace_back(new test_add_gumbel(type_ids, {40000, 1}, t, 0, 39000, 20, 0.95f, true, false));
+            test_cases.emplace_back(new test_add_gumbel(type_ids, {12000, 1}, t, 0, 0, 40, 0.95f, false, false));
+        }
+    }
+
+    for (ggml_type type_ids : {GGML_TYPE_F32, GGML_TYPE_I32}) {
+        for (float temperature : {0.0f, 1.0f}) {
+            test_cases.emplace_back(new test_add_gumbel_manual(type_ids, 1000, 3, temperature, 0, 0, 1.0f));
+            test_cases.emplace_back(new test_add_gumbel_manual(type_ids, 24576, 1, temperature, 20000, 20, 0.95f));
+            test_cases.emplace_back(new test_add_gumbel_manual(type_ids, 40000, 1, temperature, 39000, 128, 0.5f));
+        }
+    }
+
     for (int ne3 : {1, 3}) { // CUDA backward pass only supports ne3 == 1
         test_cases.emplace_back(new test_repeat(GGML_TYPE_F32, {10, 5, 4, ne3}, {1, 1, 1, 1}));
         test_cases.emplace_back(new test_repeat(GGML_TYPE_F32, {10, 5, 4, ne3}, {2, 1, 1, 1}));
@@ -15186,6 +15353,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {32, 10, 1, 1}));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {1024, 10, 1, 1}));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {32000, 512, 1, 1}));
+    test_cases.emplace_back(new test_add_gumbel(GGML_TYPE_F32, {24576, 1}, 1.0f, 0, 0, 0, 1.0f, false, false));
+    test_cases.emplace_back(new test_add_gumbel(GGML_TYPE_F32, {24576, 1}, 1.0f, 0, 20000, 20, 0.95f, false, false));
 
     test_cases.emplace_back(new test_pad_reflect_1d(GGML_TYPE_F32, {512, 34, 2, 1}));
     test_cases.emplace_back(new test_pad_reflect_1d(GGML_TYPE_F32, {3000, 80, 1, 1}));

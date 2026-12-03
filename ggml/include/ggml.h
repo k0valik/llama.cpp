@@ -435,6 +435,8 @@ extern "C" {
 
         GGML_OP_SIGMOID_BACK,
 
+        GGML_OP_ADD_GUMBEL,
+
         GGML_OP_COUNT,
     };
 
@@ -894,6 +896,22 @@ extern "C" {
     GGML_API struct ggml_tensor * ggml_argmax(
             struct ggml_context * ctx,
             struct ggml_tensor  * a);
+
+    // Add temperature-scaled counter-based Gumbel noise to retained F32 logits [n, rows].
+    // ids is a contiguous I32 or F32 vector of n integer token IDs. p is six contiguous I32 values:
+    // {seed, counter, temperature bits, valid count, top-k, top-p bits}.
+    // Nonpositive valid count means all; nonpositive top-k disables filtering. More than 128
+    // top-k candidates also disables top-k/top-p filtering. Zero temperature copies the input.
+    // The counter for each row is uint32_t(counter + k_off + row); dropped logits become -INFINITY.
+    GGML_API struct ggml_tensor * ggml_add_gumbel(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * ids,
+            struct ggml_tensor  * p,
+            int32_t               k_off);
+
+    // Gumbel noise -log(-log(u)) with u in (0, 1) from a hash of (seed, ctr, id), 52 random bits
+    GGML_API float ggml_gumbel_noise(uint32_t seed, uint64_t ctr, int32_t id);
 
     // count number of equal elements in a and b
     GGML_API struct ggml_tensor * ggml_count_equal(
