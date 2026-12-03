@@ -1,6 +1,7 @@
 #include "common.cuh"
 #include "fattn-common.cuh"
 #include "fattn-mma-f16.cuh"
+#include "fattn-mma-q4i8.cuh"
 #include "fattn-tile.cuh"
 #include "fattn-vec.cuh"
 #include "fattn.cuh"
@@ -157,6 +158,54 @@ bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_
         mask->ne[0] == K->ne[1] && mask->ne[1] >= Q->ne[1] && mask->ne[2] == 1 &&
         K->ne[1] >= std::max<int64_t>(4096, GGML_CUDA_CC_IS_NVIDIA(cc) ? 2*n_gather : 2LL*n_kv_max);
 #endif // !defined(GGML_USE_MUSA)
+}
+
+bool ggml_cuda_flash_attn_ext_mma_f16_use_q4_0_KV(const int cc, const ggml_tensor * dst) {
+    const ggml_tensor * Q    = dst->src[0];
+    const ggml_tensor * K    = dst->src[1];
+    const ggml_tensor * V    = dst->src[2];
+    const ggml_tensor * mask = dst->src[3];
+
+    // The direct Q4 loader does not gather the upstream per-query KV row map.
+    if (dst->src[5] || K->type != GGML_TYPE_Q4_0 || V->type != GGML_TYPE_Q4_0 || K->ne[0] != 256 || V->ne[0] != 256 || !cp_async_available(cc)) {
+        return false;
+    }
+
+    float max_bias = 0.0f;
+    float logit_softcap = 0.0f;
+    memcpy(&max_bias,      (const float *) dst->op_params + 1, sizeof(float));
+    memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
+    if (logit_softcap != 0.0f) {
+        return false;
+    }
+
+    // Same condition as use_gqa_opt in ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2, guarantees ncols2 >= 2.
+    if (!mask || max_bias != 0.0f || K->ne[1] % FATTN_KQ_STRIDE != 0 || Q->ne[2] / K->ne[2] < 2) {
+        return false;
+    }
+    for (const ggml_tensor * t : {Q, mask}) {
+        for (size_t i = 1; i < GGML_MAX_DIMS; ++i) {
+            if (t->nb[i] % 16 != 0) {
+                return false;
+            }
+        }
+    }
+
+    // The raw K/V rows are copied in chunks of 16 bytes.
+    for (const ggml_tensor * t : {K, V}) {
+        if ((uintptr_t) t->data % 16 != 0 || t->view_offs % 16 != 0) {
+            return false;
+        }
+        for (size_t i = 1; i < GGML_MAX_DIMS; ++i) {
+            if (t->nb[i] % 16 != 0) {
+                return false;
+            }
+        }
+    }
+
+    // The sparse kernels read the F16 K/V buffers.
+    return !ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 1, 8) &&
+           !ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 8, 8);
 }
 
 template <int DKQ, int DV, int ncols2, ggml_type type_K, ggml_type type_V>
@@ -603,6 +652,11 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         return BEST_FATTN_KERNEL_NONE;
     }
 
+    if (getenv("GGML_CUDA_FA_NO_Q4I8") == nullptr &&
+            ggml_cuda_flash_attn_ext_mma_q4i8_supported(device, dst)) {
+        return BEST_FATTN_KERNEL_MMA_F16;
+    }
+
     const ggml_tensor * KQV   = dst;
     const ggml_tensor * Q     = dst->src[0];
     const ggml_tensor * K     = dst->src[1];
@@ -818,19 +872,28 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
     bool need_f16_K = false;
     bool need_f16_V = false;
 
-    switch (kernel) {
-        case BEST_FATTN_KERNEL_TILE:
-        case BEST_FATTN_KERNEL_MMA_F16:
-            need_f16_K = true;
-            need_f16_V = true;
-            break;
-        case BEST_FATTN_KERNEL_VEC: {
-            const bool f16_fallback = ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) == nullptr;
-            need_f16_K = K->type == GGML_TYPE_F32 || f16_fallback;
-            need_f16_V = V->type == GGML_TYPE_F32 || f16_fallback;
-        } break;
-        case BEST_FATTN_KERNEL_NONE:
-            break;
+    const bool use_q4i8 = getenv("GGML_CUDA_FA_NO_Q4I8") == nullptr &&
+        ggml_cuda_flash_attn_ext_mma_q4i8_supported(device, dst);
+    if (use_q4i8) {
+        // The INT8 prefill kernel reads q4_0 K/V directly and takes F16 K/V as-is;
+        // F16 scratch is reserved for the conversion fallback.
+        need_f16_K = K->type != GGML_TYPE_Q4_0;
+        need_f16_V = need_f16_K;
+    } else {
+        switch (kernel) {
+            case BEST_FATTN_KERNEL_TILE:
+            case BEST_FATTN_KERNEL_MMA_F16:
+                need_f16_K = true;
+                need_f16_V = true;
+                break;
+            case BEST_FATTN_KERNEL_VEC: {
+                const bool f16_fallback = ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) == nullptr;
+                need_f16_K = K->type == GGML_TYPE_F32 || f16_fallback;
+                need_f16_V = V->type == GGML_TYPE_F32 || f16_fallback;
+            } break;
+            case BEST_FATTN_KERNEL_NONE:
+                break;
+        }
     }
 
     const ggml_cuda_flash_attn_ext_f16_extra_data f16_extra =
@@ -841,7 +904,13 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
 
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_set_device(ctx.device);
-    switch (ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst)) {
+    const int device = ggml_cuda_get_device();
+    if (getenv("GGML_CUDA_FA_NO_Q4I8") == nullptr &&
+            ggml_cuda_flash_attn_ext_mma_q4i8_supported(device, dst)) {
+        ggml_cuda_flash_attn_ext_mma_q4i8(ctx, dst);
+        return;
+    }
+    switch (ggml_cuda_get_best_fattn_kernel(device, dst)) {
         case BEST_FATTN_KERNEL_NONE:
             GGML_ABORT("fatal error");
         case BEST_FATTN_KERNEL_TILE:
